@@ -367,7 +367,7 @@ function buildQaBodyAnalysis(raw: string): QaBodyAnalysis {
   for (const legacy of scanLegacyResidualAutolinks(raw, protectedRanges, coveredRanges)) {
     events.push({ start: legacy.start, end: legacy.end, kind: "placeholder", text: placeholderText(legacy.label) });
   }
-  for (const legacy of scanLegacyResidualDefinitions(raw, protectedRanges, coveredRanges, analysis.htmlRanges)) {
+  for (const legacy of scanLegacyResidualDefinitions(raw, protectedRanges, coveredRanges, analysis.htmlRanges, analysis.paragraphRanges)) {
     events.push({ start: legacy.start, end: legacy.end, kind: "definition" });
   }
   for (const html of scanRichHtmlEvents(raw, protectedRanges)) {

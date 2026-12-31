@@ -113,9 +113,10 @@ const NON_AUTHORITY_URI_SCHEMES = new Set([
 ]);
 const FILE_URI_TOKEN_RE = /file:\/\/[^\s<>"'`\[\]，。；：！？（）【】、]+/iy;
 const WINDOWS_DRIVE_TOKEN_RE = /[A-Za-z]:[\\/][^\s<>"'`\[\]，。；：！？（）【】、]*/y;
-const UNC_TOKEN_RE = /\\+[A-Za-z0-9._-]+\\[^\s<>()[\]"'，。；：！？（）【】、]+/y;
+const UNC_DOUBLE_TOKEN_RE = /\\{2,}[A-Za-z0-9._-]+\\[^\s<>()[\]"'，。；：！？（）【】、]+/y;
+const UNC_SINGLE_TOKEN_RE = /\\[A-Za-z0-9._-]+\\[^\s<>()[\]"'，。；：！？（）【】、]+/y;
 const HOME_TOKEN_RE = /~\/[^\s<>()[\]"'，。；：！？（）【】、]+/y;
-const POSIX_TOKEN_RE = /\/(?:[^\s<>()[\]"'，。；：！？（）【】、/]+\/)+[^\s<>()[\]"'，。；：！？（）【】、/]+/y;
+const POSIX_TOKEN_RE = /\/+(?:[^\s<>()[\]"'，。；：！？（）【】、/]+\/)+[^\s<>()[\]"'，。；：！？（）【】、/]+/y;
 const CHINESE_PUNCTUATION = "，。；：！？（）【】、";
 
 function isUriTerminator(ch: string): boolean {
@@ -158,6 +159,108 @@ function matchNonLocalUriLength(text: string, index: number): number {
   return end - index;
 }
 
+function isSpacedPathStopChar(ch: string): boolean {
+  if (/\s/.test(ch)) return true;
+  if (ch === "<" || ch === ">" || ch === "\"" || ch === "'" || ch === "`") return true;
+  if (ch === "[" || ch === "]" || ch === "(" || ch === ")" || ch === "{" || ch === "}") return true;
+  if (ch === "," || ch === "." || ch === ";" || ch === ":" || ch === "!" || ch === "?" || ch === "|") return true;
+  return CHINESE_PUNCTUATION.includes(ch);
+}
+
+/** Does a new absolute path start at `index`? Used to stop spaced-directory continuation. */
+function startsNewAbsolutePath(text: string, index: number): boolean {
+  if (index < 0 || index >= text.length) return false;
+  const ch = text[index]!;
+  if (ch === "/") return true;
+  if (ch === "~" && text[index + 1] === "/") return true;
+  if (ch === "\\" && text[index + 1] === "\\") return true;
+  if (/^[A-Za-z]:[\\/]/.test(text.slice(index, index + 3))) return true;
+  if (/^file:\/\//i.test(text.slice(index, index + 7))) return true;
+  return false;
+}
+
+/**
+ * R3-B4: after a local path prefix matched up to a space, swallow only space-connected directory
+ * text that still leads to a real path separator (`\` or `/`), never crossing a newline, quote,
+ * bracket, sentence punctuation, or the start of another absolute path. Returns the index just
+ * after the separator, or -1 when no continuation belongs to this path.
+ */
+function scanSpacedPathContinuation(text: string, spaceStart: number): number {
+  const len = text.length;
+  let p = spaceStart;
+  while (p < len && (text[p] === " " || text[p] === "\t")) p += 1;
+  if (p >= len) return -1;
+  if (text[p] === "\n" || text[p] === "\r") return -1;
+  if (startsNewAbsolutePath(text, p)) return -1;
+  let q = p;
+  while (q < len) {
+    const ch = text[q]!;
+    if (ch === "\n" || ch === "\r") return -1;
+    if (ch === "\\" || ch === "/") return q + 1;
+    if (ch === " " || ch === "\t") {
+      let n = q;
+      while (n < len && (text[n] === " " || text[n] === "\t")) n += 1;
+      if (n >= len) return -1;
+      if (text[n] === "\n" || text[n] === "\r") return -1;
+      if (startsNewAbsolutePath(text, n)) return -1;
+      q = n;
+      continue;
+    }
+    if (isSpacedPathStopChar(ch)) return -1;
+    q += 1;
+  }
+  return -1;
+}
+
+/** Extend a bare local path token across spaced directory segments; the final filename stops at space. */
+function extendSpacedLocalPathEnd(text: string, initialEnd: number): number {
+  let end = initialEnd;
+  while (end < text.length && (text[end] === " " || text[end] === "\t")) {
+    const extended = scanSpacedPathContinuation(text, end);
+    if (extended <= end) break;
+    end = extended;
+    while (end < text.length) {
+      const ch = text[end]!;
+      if (ch === " " || ch === "\t" || isSpacedPathStopChar(ch)) break;
+      end += 1;
+    }
+  }
+  return end;
+}
+
+/** R3-B5: inside `$...$` / `$$...$$` math context on the same line? */
+function isInsideDollarMathContext(text: string, index: number): boolean {
+  const len = text.length;
+  let lineStart = index;
+  while (lineStart > 0 && text[lineStart - 1] !== "\n" && text[lineStart - 1] !== "\r") lineStart -= 1;
+  let before = -1;
+  for (let k = index - 1; k >= lineStart; k -= 1) {
+    if (text[k] === "$") { before = k; break; }
+  }
+  if (before < 0) return false;
+  let lineEnd = index;
+  while (lineEnd < len && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd += 1;
+  let after = -1;
+  for (let k = index + 1; k < lineEnd; k += 1) {
+    if (text[k] === "$") { after = k; break; }
+  }
+  return after >= 0;
+}
+
+/**
+ * R3-B5: a single-leading-backslash token is mdast-unescaped UNC only when it has a complete UNC
+ * shape (>=3 segments: `\server\share\target`) or an explicit file extension outside `$...$` math.
+ * Two-segment `\alpha\beta` LaTeX commands stay byte-for-byte.
+ */
+function isSingleUncTokenAccepted(text: string, index: number, token: string): boolean {
+  const segments = token.split("\\").filter(segment => segment.length > 0);
+  if (segments.length >= 3) return true;
+  if (segments.length !== 2) return false;
+  const last = segments[segments.length - 1]!;
+  if (!/\.[A-Za-z0-9]{1,8}$/.test(last)) return false;
+  return !isInsideDollarMathContext(text, index);
+}
+
 /** End index (exclusive) of a local path token starting at `index`, or -1 when none starts there. */
 function matchLocalPathTokenEnd(text: string, index: number): number {
   const trySticky = (re: RegExp): number => {
@@ -171,20 +274,30 @@ function matchLocalPathTokenEnd(text: string, index: number): number {
   // Priority 3: Windows drive path.
   if (isDriveLeftBoundaryOk(text, index)) {
     const driveEnd = trySticky(WINDOWS_DRIVE_TOKEN_RE);
-    if (driveEnd > 0) return driveEnd;
+    if (driveEnd > 0) return extendSpacedLocalPathEnd(text, driveEnd);
   }
-  // Priority 4: UNC (raw double backslash or mdast-unescaped single backslash).
-  const uncEnd = trySticky(UNC_TOKEN_RE);
-  if (uncEnd > 0) return uncEnd;
+  // Priority 4: UNC. Raw double-backslash runs are unconditional; single-leading is only the
+  // mdast-unescaped form of a real UNC, never a LaTeX command like `\alpha\beta`.
+  if (text[index] === "\\") {
+    if (text[index + 1] === "\\") {
+      const doubleEnd = trySticky(UNC_DOUBLE_TOKEN_RE);
+      if (doubleEnd > 0) return extendSpacedLocalPathEnd(text, doubleEnd);
+    } else if (index === 0 || text[index - 1] !== "\\") {
+      const singleEnd = trySticky(UNC_SINGLE_TOKEN_RE);
+      if (singleEnd > 0 && isSingleUncTokenAccepted(text, index, text.slice(index, singleEnd))) {
+        return extendSpacedLocalPathEnd(text, singleEnd);
+      }
+    }
+  }
   // Priority 5: home directory.
   if (isHomeLeftBoundaryOk(text, index)) {
     const homeEnd = trySticky(HOME_TOKEN_RE);
-    if (homeEnd > 0) return homeEnd;
+    if (homeEnd > 0) return extendSpacedLocalPathEnd(text, homeEnd);
   }
   // Priority 6: POSIX absolute path with at least two non-empty segments.
   if (text[index] === "/" && isPosixLeftBoundaryOk(text, index)) {
     const posixEnd = trySticky(POSIX_TOKEN_RE);
-    if (posixEnd > 0) return posixEnd;
+    if (posixEnd > 0) return extendSpacedLocalPathEnd(text, posixEnd);
   }
   return -1;
 }
@@ -192,6 +305,26 @@ function matchLocalPathTokenEnd(text: string, index: number): number {
 function safeVisiblePathReplacement(token: string): string {
   const safe = safeVisiblePathBasename(token);
   return safe.length > 0 ? safe : "图片";
+}
+
+/**
+ * R3-B4: paired angle brackets around a real local path may contain spaces
+ * (`<C:\Program Files\secret.png>`, `</home/alice/my secret/a.png>`, `<~/my secret/a.png>`,
+ * `<file:///C:/a b.png>`). Consume to the matching `>` and replace the whole wrapper by basename.
+ */
+function matchAngleWrappedLocalPath(text: string, openIndex: number): { end: number; replacement: string } | null {
+  let gt = openIndex + 1;
+  while (gt < text.length) {
+    const ch = text[gt]!;
+    if (ch === ">") break;
+    if (ch === "<" || ch === "\n" || ch === "\r") return null;
+    gt += 1;
+  }
+  if (gt >= text.length || text[gt] !== ">") return null;
+  const candidate = text.slice(openIndex + 1, gt);
+  if (candidate.length === 0) return null;
+  if (matchLocalPathTokenEnd(candidate, 0) <= 0) return null;
+  return { end: gt + 1, replacement: safeVisiblePathReplacement(candidate) };
 }
 
 /**
@@ -214,10 +347,10 @@ export function sanitizeVisiblePathTokens(raw: string | null | undefined): strin
     }
     // Paired angle brackets are only stripped when they wrap a REAL local path/file token.
     if (text[i] === "<") {
-      const innerEnd = matchLocalPathTokenEnd(text, i + 1);
-      if (innerEnd > i + 1 && text[innerEnd] === ">") {
-        out += safeVisiblePathReplacement(text.slice(i + 1, innerEnd));
-        i = innerEnd + 1;
+      const angle = matchAngleWrappedLocalPath(text, i);
+      if (angle !== null) {
+        out += angle.replacement;
+        i = angle.end;
         continue;
       }
       out += "<";
@@ -262,9 +395,13 @@ const BLOCK_BOUNDARY_NODE_TYPES = new Set([
   "footnoteDefinition", "definition", "thematicBreak", "code", "math", "yaml", "toml",
 ]);
 
-/** HTML void elements (never open a raw-HTML scope). */
+/**
+ * R3-B2 / HTML5: ONLY true void elements never enter an element stack. Every other tag — including
+ * `<span/>`, `<span />`, `<code/>` and custom `<x-widget/>` — opens an element even when written
+ * with `/>`, and stays open until a real matching closing tag (or fail-closed block end).
+ */
 const HTML_VOID_TAGS = new Set([
-  "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "bgsound", "frame", "image",
+  "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
 ]);
 
 interface HtmlTagToken {
@@ -350,7 +487,7 @@ function* walkConservative(root: AstNode): Generator<{ node: AstNode; htmlOpaque
     if (node.type === "html" && typeof node.value === "string") {
       forEachHtmlTag(node.value, tag => {
         if (tag.closing) popMatchingHtmlTag(openHtmlTags, tag.name);
-        else if (!tag.selfClosing && !HTML_VOID_TAGS.has(tag.name)) openHtmlTags.push(tag.name);
+        else if (!HTML_VOID_TAGS.has(tag.name)) openHtmlTags.push(tag.name);
       });
     }
     yield { node, htmlOpaque, ancestors };
@@ -372,13 +509,107 @@ function containsImageDescendant(root: AstNode): boolean {
   return false;
 }
 
-function plainTextOf(root: AstNode): string {
+/** Balanced CommonMark label bracket scanner (nested `[...]`, escapes, inline code spans). */
+function findBalancedLabelEnd(text: string, openIndex: number): number {
+  if (text[openIndex] !== "[") return -1;
+  let j = openIndex + 1;
+  let depth = 1;
+  while (j < text.length) {
+    const ch = text[j]!;
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === "`") {
+      let runLen = 0;
+      while (j + runLen < text.length && text[j + runLen] === "`") runLen += 1;
+      let k = j + runLen;
+      let closeAt = -1;
+      while (k < text.length) {
+        if (text[k] !== "`") { k += 1; continue; }
+        let closeRun = 0;
+        while (k + closeRun < text.length && text[k + closeRun] === "`") closeRun += 1;
+        if (closeRun === runLen) { closeAt = k + closeRun; break; }
+        k += closeRun;
+      }
+      if (closeAt > 0) { j = closeAt; continue; }
+      j += runLen;
+      continue;
+    }
+    if (ch === "[") depth += 1;
+    else if (ch === "]") { depth -= 1; if (depth === 0) return j; }
+    j += 1;
+  }
+  return -1;
+}
+
+function rawImageLabelFromSource(markdown: string, node: AstNode): string | null {
+  const start = node.position?.start?.offset;
+  const end = node.position?.end?.offset;
+  if (typeof start !== "number" || typeof end !== "number" || end <= start + 3) return null;
+  if (markdown[start] !== "!" || markdown[start + 1] !== "[") return null;
+  const labelEnd = findBalancedLabelEnd(markdown, start + 1);
+  if (labelEnd < 0 || labelEnd >= end) return null;
+  return markdown.slice(start + 2, labelEnd);
+}
+
+/** Flatten label AST to visible text while keeping original `$…$` / `$$…$$` math delimiters from source. */
+function flattenLabelText(root: AstNode, source: string): string {
   let out = "";
   const stack: AstNode[] = [...(root.children ?? [])].reverse();
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (node.type === "text" || node.type === "inlineCode" || node.type === "code") {
       if (typeof node.value === "string") out += node.value;
+      continue;
+    }
+    if (node.type === "inlineMath" || node.type === "math") {
+      const start = node.position?.start?.offset;
+      const end = node.position?.end?.offset;
+      if (typeof start === "number" && typeof end === "number" && end > start) out += source.slice(start, end);
+      else if (typeof node.value === "string") out += `$${node.value}$`;
+      continue;
+    }
+    if (node.type === "image" || node.type === "imageReference") {
+      if (typeof node.alt === "string") out += node.alt;
+      continue;
+    }
+    if (node.children && node.children.length > 0) {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
+    }
+  }
+  return out;
+}
+
+/**
+ * R3-B5: mdast's computed `image.alt` drops `$` math delimiters. Reconstruct the visible alt from
+ * the raw balanced label only when the label actually contains math nodes, preserving `$…$`.
+ */
+function imageAltWithSourceMath(markdown: string, node: AstNode, fallbackAlt: string): string {
+  const rawLabel = rawImageLabelFromSource(markdown, node);
+  if (rawLabel === null || !rawLabel.includes("$")) return fallbackAlt;
+  const labelRoot = fromMarkdown(rawLabel, {
+    extensions: [gfmTable(), math()],
+    mdastExtensions: [gfmTableFromMarkdown(), mathFromMarkdown()],
+  }) as unknown as AstNode;
+  let hasMath = false;
+  for (const child of walk(labelRoot)) {
+    if (child.type === "inlineMath" || child.type === "math") { hasMath = true; break; }
+  }
+  return hasMath ? flattenLabelText(labelRoot, rawLabel) : fallbackAlt;
+}
+
+function plainTextOf(root: AstNode, markdown: string): string {
+  let out = "";
+  const stack: AstNode[] = [...(root.children ?? [])].reverse();
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === "text" || node.type === "inlineCode" || node.type === "code") {
+      if (typeof node.value === "string") out += node.value;
+      continue;
+    }
+    if (node.type === "inlineMath" || node.type === "math") {
+      const start = node.position?.start?.offset;
+      const end = node.position?.end?.offset;
+      if (typeof start === "number" && typeof end === "number" && end > start) out += markdown.slice(start, end);
+      else if (typeof node.value === "string") out += `$${node.value}$`;
       continue;
     }
     if (node.type === "image" || node.type === "imageReference") {
@@ -415,13 +646,20 @@ function isAutolinkLinkNode(markdown: string, node: AstNode): boolean {
 }
 
 /** R257: readable fallback for a link wrapper that contains an image: replace each image node with `[图片：alt]`. */
-function readableTextWithImagePlaceholders(root: AstNode): string {
+function readableTextWithImagePlaceholders(root: AstNode, markdown: string): string {
   let out = "";
   const stack: AstNode[] = [...(root.children ?? [])].reverse();
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (node.type === "text" || node.type === "inlineCode" || node.type === "code") {
       if (typeof node.value === "string") out += node.value;
+      continue;
+    }
+    if (node.type === "inlineMath" || node.type === "math") {
+      const start = node.position?.start?.offset;
+      const end = node.position?.end?.offset;
+      if (typeof start === "number" && typeof end === "number" && end > start) out += markdown.slice(start, end);
+      else if (typeof node.value === "string") out += `$${node.value}$`;
       continue;
     }
     if (node.type === "image" || node.type === "imageReference") {
@@ -448,11 +686,78 @@ interface ParsedChatMarkdown {
   readonly slashMathRanges: readonly { start: number; end: number }[];
 }
 
+/**
+ * R257 r4 / R3-B1: mdast keeps a line that STARTS with `<script>`/`<style>`/`<textarea>`/`<iframe>`/
+ * `<title>`/`<pre>` as one raw block `html` leaf, even after its closing tag. Inline-context
+ * wrappers (`前文 <script>…`) are already normal paragraph children; for block-start raw text
+ * elements we parse only the suffix AFTER the real closing tag as Markdown at its original source
+ * offsets, so trailing genuine links/images stay discoverable (and dangerous trailing HTML is still
+ * sanitized by the raw scanner). Content inside the element remains opaque.
+ */
+const RAW_BLOCK_SUFFIX_RECOVERY_TAGS = new Set(["script", "style", "textarea", "iframe", "title", "pre"]);
+
+function shiftAstOffsets(node: AstNode, delta: number): AstNode {
+  const stack: AstNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const position = current.position;
+    if (position) {
+      if (position.start && typeof position.start.offset === "number") position.start.offset += delta;
+      if (position.end && typeof position.end.offset === "number") position.end.offset += delta;
+    }
+    if (current.children) for (const child of current.children) stack.push(child);
+  }
+  return node;
+}
+
+function rawBlockSuffix(node: AstNode, markdown: string): { suffix: string; suffixStart: number } | null {
+  if (node.type !== "html" || typeof node.value !== "string") return null;
+  const start = node.position?.start?.offset;
+  const end = node.position?.end?.offset;
+  if (typeof start !== "number" || typeof end !== "number" || end <= start) return null;
+  const raw = markdown.slice(start, end);
+  const openMatch = /^[ \t]{0,3}<([A-Za-z][A-Za-z0-9-]*)\b[^>]*>/.exec(raw);
+  if (!openMatch) return null;
+  const tag = openMatch[1]!.toLowerCase();
+  if (!RAW_BLOCK_SUFFIX_RECOVERY_TAGS.has(tag)) return null;
+  const closeRe = new RegExp(`</${tag}\\s*>`, "ig");
+  closeRe.lastIndex = openMatch[0].length;
+  const closeMatch = closeRe.exec(raw);
+  if (!closeMatch) return null;
+  const closeEnd = closeMatch.index + closeMatch[0].length;
+  const suffix = raw.slice(closeEnd);
+  if (suffix.trim().length === 0) return null;
+  return { suffix, suffixStart: start + closeEnd };
+}
+
+function augmentRawBlockSuffixes(root: AstNode, markdown: string): void {
+  const children = root.children;
+  if (!children || children.length === 0) return;
+  const next: AstNode[] = [];
+  let changed = false;
+  for (const child of children) {
+    next.push(child);
+    const recovered = rawBlockSuffix(child, markdown);
+    if (!recovered) continue;
+    const suffixRoot = fromMarkdown(recovered.suffix, {
+      extensions: [gfmTable(), math()],
+      mdastExtensions: [gfmTableFromMarkdown(), mathFromMarkdown()],
+    }) as unknown as AstNode;
+    augmentRawBlockSuffixes(suffixRoot, recovered.suffix);
+    for (const suffixChild of suffixRoot.children ?? []) {
+      next.push(shiftAstOffsets(suffixChild, recovered.suffixStart));
+    }
+    changed = true;
+  }
+  if (changed) (root as { children?: readonly AstNode[] }).children = next;
+}
+
 function parseChatMarkdown(markdown: string): ParsedChatMarkdown {
   const root = fromMarkdown(markdown, {
     extensions: [gfmTable(), math()],
     mdastExtensions: [gfmTableFromMarkdown(), mathFromMarkdown()],
   }) as unknown as AstNode;
+  augmentRawBlockSuffixes(root, markdown);
   const slashMathRanges = collectSlashMathRanges(root, markdown);
   const insideSlashMath = (offset: number | null | undefined): boolean => {
     if (typeof offset !== "number") return true; // no source position => cannot clear the node, fail closed
@@ -508,6 +813,8 @@ export interface QaMarkdownImageAnalysis {
   readonly definitions: readonly QaMarkdownDefinitionRange[];
   /** R257 r2 / R1-M3: raw HTML node ranges (block HTML leaves + inline tag nodes) for strict residual definitions. */
   readonly htmlRanges: readonly { readonly start: number; readonly end: number }[];
+  /** R257 r4 / R3-B3: mdast paragraph node ranges so definition-like continuation lines are never deleted. */
+  readonly paragraphRanges: readonly { readonly start: number; readonly end: number }[];
   /**
    * R145 safety shield: parser-owned opaque ranges (code/inlineCode/math/inlineMath + slash-delimiter math)
    * where residual legacy-syntax downgrade must never touch source text.
@@ -530,24 +837,24 @@ function collectOccurrencesFromParsed(markdown: string, parsed: ParsedChatMarkdo
     if (node.type === "image") {
       kind = "inline_image";
       rawDestination = typeof node.url === "string" ? node.url : null;
-      rawLabel = node.alt ?? "";
+      rawLabel = imageAltWithSourceMath(markdown, node, node.alt ?? "");
     } else if (node.type === "imageReference") {
       kind = "inline_image";
       rawDestination = typeof node.identifier === "string" ? parsed.definitions.get(node.identifier) ?? null : null;
-      rawLabel = node.alt ?? "";
+      rawLabel = imageAltWithSourceMath(markdown, node, node.alt ?? "");
     } else if (node.type === "link") {
       kind = "link";
       if (isAutolinkLinkNode(markdown, node)) continue;
       if (containsImageDescendant(node)) continue;
       if (typeof node.url !== "string") continue;
       rawDestination = node.url;
-      rawLabel = plainTextOf(node);
+      rawLabel = plainTextOf(node, markdown);
     } else if (node.type === "linkReference") {
       kind = "link";
       if (containsImageDescendant(node)) continue;
       if (typeof node.identifier !== "string") continue;
       rawDestination = parsed.definitions.get(node.identifier) ?? null;
-      rawLabel = plainTextOf(node);
+      rawLabel = plainTextOf(node, markdown);
     } else continue;
     const start = node.position?.start?.offset;
     const end = node.position?.end?.offset;
@@ -568,7 +875,7 @@ function collectOccurrencesFromParsed(markdown: string, parsed: ParsedChatMarkdo
         const wrapperStart = ancestor.position?.start?.offset;
         const wrapperEnd = ancestor.position?.end?.offset;
         if (typeof wrapperStart === "number" && typeof wrapperEnd === "number" && wrapperEnd > wrapperStart) {
-          linkWrapper = { start: wrapperStart, end: wrapperEnd, text: readableTextWithImagePlaceholders(ancestor) };
+          linkWrapper = { start: wrapperStart, end: wrapperEnd, text: readableTextWithImagePlaceholders(ancestor, markdown) };
         }
         break;
       }
@@ -617,23 +924,27 @@ export function collectChatImageOccurrences(markdown: string): readonly QaMarkdo
  * with decoded-once destinations and definition ranges for path-free rewriting.
  */
 export function collectQaMarkdownImageAnalysis(markdown: string): QaMarkdownImageAnalysis {
-  if (typeof markdown !== "string" || markdown.length === 0) return { occurrences: [], definitions: [], htmlRanges: [], protectedRanges: [] };
+  if (typeof markdown !== "string" || markdown.length === 0) return { occurrences: [], definitions: [], htmlRanges: [], paragraphRanges: [], protectedRanges: [] };
   const parsed = parseChatMarkdown(markdown);
   const protectedRanges: Array<{ start: number; end: number }> = [...parsed.slashMathRanges];
   const htmlRanges: Array<{ start: number; end: number }> = [];
+  const paragraphRanges: Array<{ start: number; end: number }> = [];
   for (const node of walk(parsed.root)) {
     const start = node.position?.start?.offset;
     const end = node.position?.end?.offset;
     if (typeof start !== "number" || typeof end !== "number" || end <= start) continue;
     if (node.type === "html") htmlRanges.push({ start, end });
+    if (node.type === "paragraph") paragraphRanges.push({ start, end });
     if (node.type === "code" || node.type === "inlineCode" || node.type === "math" || node.type === "inlineMath") protectedRanges.push({ start, end });
   }
   protectedRanges.sort((a, b) => a.start - b.start);
   htmlRanges.sort((a, b) => a.start - b.start);
+  paragraphRanges.sort((a, b) => a.start - b.start);
   return {
     occurrences: collectOccurrencesFromParsed(markdown, parsed),
     definitions: collectDefinitionRanges(parsed.root),
     htmlRanges,
+    paragraphRanges,
     protectedRanges,
   };
 }
@@ -716,32 +1027,47 @@ function displayFileNameFromDestination(destination: string): string {
  * from mdast `text` node raw source positions only. Text inside code/inlineCode/math nodes is never
  * a `text` child, so a delimiter merely quoted in code cannot open/close math.
  *
- * Inline raw HTML is tracked with a REAL streaming code-element stack over ALL descendants (not a
- * direct-parent check): the code tag set is strictly {code, pre, kbd, samp, var}. While that stack
- * is non-empty (even when the delimiter text sits inside `**strong**` / `*emphasis*` / links), no
- * `\(`/`\[`/`\)`/`\]` is recognized. Non-code tags (svg/script/style/img/iframe/…) never touch the
- * stack, so math containing harmless or dangerous non-code tags keeps pairing normally. The stack
- * resets at every block/paragraph boundary; unmatched openers still fail closed through EOF.
- * Delimiters pair across text nodes/paragraphs in document order for the common inline case.
+ * R257 r4 / R3-B1+B2: inline raw HTML is tracked with a REAL streaming HTML5 element stack over ALL
+ * descendants (not a direct-parent check). Only true HTML void elements skip pushing; every other
+ * non-void tag (script/style/textarea/svg/iframe/template/object/title/code/pre/span/… including
+ * `<code/>` or `<span/>` written with `/>`) pushes until a real matching closing tag or block end.
+ *
+ * State-driven slash math:
+ *  - while no formula is open (`openers.length === 0`), ANY non-empty HTML element stack makes all
+ *    descendant `text` nodes (even inside `**strong**` / `*emphasis*` / links) ineligible to open a
+ *    new `\(` / `\[`;
+ *  - once a formula was legally opened in pure Markdown text (`htmlStack.length === 0`), non-code
+ *    HTML tags encountered inside the formula are NOT pushed and never block the closing `\)`/`\]`;
+ *    code-class tags ({code, pre, kbd, samp, var}) still shield their inner text. After the closing
+ *    delimiter returns `openers.length` to 0, full HTML stack tracking resumes.
+ * The stack resets at every block/paragraph boundary; unmatched openers still fail closed through
+ * EOF. Delimiters pair across text nodes/paragraphs in document order for the common inline case.
  */
 const INLINE_HTML_CODE_TAGS = new Set(["code", "pre", "kbd", "samp", "var"]);
 
 function collectSlashMathRanges(root: AstNode, originalMarkdown: string): Array<{ start: number; end: number }> {
   const ranges: Array<{ start: number; end: number }> = [];
   const openers: Array<{ kind: "(" | "["; start: number }> = [];
-  const codeHtmlStack: string[] = [];
+  const htmlStack: string[] = [];
   const stack: AstNode[] = [root];
   while (stack.length > 0) {
     const node = stack.pop()!;
-    if (BLOCK_BOUNDARY_NODE_TYPES.has(node.type)) codeHtmlStack.length = 0;
+    if (BLOCK_BOUNDARY_NODE_TYPES.has(node.type)) htmlStack.length = 0;
     if (node.type === "html" && typeof node.value === "string") {
       forEachHtmlTag(node.value, tag => {
-        if (!INLINE_HTML_CODE_TAGS.has(tag.name)) return;
-        if (tag.closing) popMatchingHtmlTag(codeHtmlStack, tag.name);
-        else if (!tag.selfClosing) codeHtmlStack.push(tag.name);
+        if (tag.closing) {
+          popMatchingHtmlTag(htmlStack, tag.name);
+          return;
+        }
+        if (HTML_VOID_TAGS.has(tag.name)) return;
+        // Inside an already-open formula, only code-class HTML tags keep shielding delimiters;
+        // non-code tags (svg/script/b/…) must never block the closing `\)` / `\]`.
+        if (openers.length > 0 && !INLINE_HTML_CODE_TAGS.has(tag.name)) return;
+        htmlStack.push(tag.name);
       });
-    } else if (node.type === "text" && codeHtmlStack.length === 0) {
-      // R1-S2: harmless inline HTML keeps pairing active; any code-tag ancestor is excluded above.
+    } else if (node.type === "text" && htmlStack.length === 0) {
+      // R1-S2: harmless inline HTML inside a formula keeps pairing active; any open HTML element
+      // while no formula is open (or a code-class element inside a formula) excludes this text.
       const start = node.position?.start?.offset;
       const end = node.position?.end?.offset;
       if (typeof start !== "number" || typeof end !== "number" || start < 0 || end <= start) {

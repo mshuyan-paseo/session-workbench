@@ -395,26 +395,72 @@ export function isStrictCommonMarkDefinitionLine(line: string): boolean {
 }
 
 /**
- * R257 r3 / R2-B3: residual definitions are removed on EVERY non-protected full line of the whole
- * document (ordinary Markdown paragraphs and raw HTML blocks alike) only when the line is a strictly
- * valid CommonMark §4.7 definition. Plain prose lines are never swallowed; lines already removed by
- * mdast (`coveredRanges`) and any protected code/math line are skipped. The legacy `htmlRanges`
- * parameter is kept for signature compatibility and intentionally no longer restricts the scan.
+ * R257 r3 / R2-B3 + r4 / R3-B3: residual definitions are removed only when the line is a strictly
+ * valid CommonMark §4.7 definition AND:
+ *  - inside a raw HTML block range (`htmlRanges`: any such full line), OR
+ *  - inside an ordinary mdast paragraph at its block-start line, or on a consecutive leading line
+ *    whose every preceding paragraph line was also a strictly valid definition that was removed.
+ * CommonMark §4.7: a link reference definition can NEVER interrupt a paragraph. Continuation
+ * lines such as `前文\n[good]: C:/secret/good.png "title"\n后文` are ordinary paragraph text and are
+ * preserved byte-for-byte. Lines already removed by mdast (`coveredRanges`) and protected code/math
+ * lines are skipped. When `paragraphRanges` is omitted (legacy direct callers), the old all-lines
+ * behavior is retained for backward compatibility; render.ts always passes mdast paragraph ranges.
  */
 export function scanLegacyResidualDefinitions(
   text: string,
   protectedRanges: readonly Range[],
   coveredRanges: readonly Range[],
-  _htmlRanges?: readonly Range[],
+  htmlRanges?: readonly Range[],
+  paragraphRanges?: readonly Range[],
 ): LegacySafetyDefinitionEvent[] {
   const events: LegacySafetyDefinitionEvent[] = [];
   if (typeof text !== "string" || text.length < 5) return events;
+  const useParagraphRules = Array.isArray(htmlRanges) && Array.isArray(paragraphRanges);
+  const paragraphStillOnlyDefinitions = new Map<string, boolean>();
+  const markParagraphPreserved = (lineStart: number, lineEnd: number): void => {
+    if (!useParagraphRules) return;
+    const paragraph = paragraphRanges!.find(range =>
+      (range.start <= lineStart && lineStart < range.end) ||
+      (lineStart < range.start && range.start < lineEnd && lineEnd <= range.end));
+    if (!paragraph) return;
+    paragraphStillOnlyDefinitions.set(`${paragraph.start}:${paragraph.end}`, false);
+  };
   let pos = 0;
   while (pos <= text.length) {
     let lineEnd = pos;
     while (lineEnd < text.length && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd += 1;
-    if (lineEnd > pos && !overlapsAny(protectedRanges, pos, lineEnd) && !overlapsAny(coveredRanges, pos, lineEnd)) {
-      if (isStrictCommonMarkDefinitionLine(text.slice(pos, lineEnd))) events.push({ start: pos, end: lineEnd });
+    if (lineEnd > pos) {
+      if (overlapsAny(protectedRanges, pos, lineEnd) || overlapsAny(coveredRanges, pos, lineEnd)) {
+        markParagraphPreserved(pos, lineEnd);
+      } else if (useParagraphRules) {
+        const insideRawHtml = htmlRanges!.some(range => pos >= range.start && pos < range.end);
+        if (insideRawHtml) {
+          if (isStrictCommonMarkDefinitionLine(text.slice(pos, lineEnd))) events.push({ start: pos, end: lineEnd });
+        } else {
+          const paragraph = paragraphRanges!.find(range =>
+            (range.start <= pos && pos < range.end) ||
+            (pos < range.start && range.start < lineEnd && lineEnd <= range.end));
+          if (paragraph) {
+            const key = `${paragraph.start}:${paragraph.end}`;
+            let stillOnlyDefinitions = paragraphStillOnlyDefinitions.get(key);
+            if (stillOnlyDefinitions === undefined) {
+              stillOnlyDefinitions = true;
+              paragraphStillOnlyDefinitions.set(key, true);
+            }
+            if (stillOnlyDefinitions) {
+              // Container first lines (`> [g3]: …`, `- [g3]: …`) start the paragraph after the marker.
+              const contentStart = paragraph.start <= pos && pos < paragraph.end ? pos : paragraph.start;
+              if (isStrictCommonMarkDefinitionLine(text.slice(contentStart, lineEnd))) {
+                events.push({ start: pos, end: lineEnd });
+              } else {
+                paragraphStillOnlyDefinitions.set(key, false);
+              }
+            }
+          }
+        }
+      } else if (isStrictCommonMarkDefinitionLine(text.slice(pos, lineEnd))) {
+        events.push({ start: pos, end: lineEnd });
+      }
     }
     if (lineEnd >= text.length) break;
     pos = lineEnd;
