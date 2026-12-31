@@ -90,25 +90,157 @@ function safeVisiblePathBasename(token: string): string {
 }
 
 /**
- * R257 r2 / R1-M1: any file:/// or absolute path (Windows drive, UNC, POSIX) embedded in visible
- * link/wrapper text is replaced by its safe basename so raw paths can never reach chat alt or QA body.
+ * R257 r3 / R2-B1+B2: deterministic protocol-first single-pass lexer for visible path tokens.
+ *
+ * Priority (first match wins, whole token consumed once):
+ *  1. Non-local URI schemes (`https:`, `http:`, `ftp:`, `ssh:`, `mailto:`, `tel:`, `urn:` …) are
+ *     copied verbatim and never enter local drive/POSIX matching (so `https://` is not `httpbar`).
+ *  2. `file://…` or `<file://…>` → safe basename (fallback `图片` when there is no basename).
+ *  3. Windows drive path `C:\…` / `C:/…` with a strict left boundary outside `[A-Za-z0-9+._-]`
+ *     (CJK, ASCII colon, full-width brackets may precede it).
+ *  4. UNC path raw `\\server\share\…` or mdast-unescaped `\server\share\…` → safe basename.
+ *  5. Home path `~/…` with the same left boundary; POSIX requires an absolute `/seg/seg…` form.
+ *  6. POSIX absolute path with a left boundary outside `[A-Za-z0-9+._/-]` (a non-`://` colon is
+ *     allowed so `路径:/home/…` is caught) and at least two path segments (never `a/b`, `TCP/IP`,
+ *     `2026/12/30`).
+ *
+ * Angle brackets are NEVER stripped globally: plain `x < y > z` stays byte-for-byte; only a paired
+ * `<…>` whose interior is a real local path/file token loses its wrapper and becomes the basename.
+ */
+const NON_LOCAL_URI_SCHEME_RE = /[A-Za-z][A-Za-z0-9+.-]*:/y;
+const NON_AUTHORITY_URI_SCHEMES = new Set([
+  "mailto", "tel", "urn", "sms", "xmpp", "sip", "sips", "geo", "news", "magnet", "about", "blob", "data", "cid", "mid",
+]);
+const FILE_URI_TOKEN_RE = /file:\/\/[^\s<>"'`\[\]，。；：！？（）【】、]+/iy;
+const WINDOWS_DRIVE_TOKEN_RE = /[A-Za-z]:[\\/][^\s<>"'`\[\]，。；：！？（）【】、]*/y;
+const UNC_TOKEN_RE = /\\+[A-Za-z0-9._-]+\\[^\s<>()[\]"'，。；：！？（）【】、]+/y;
+const HOME_TOKEN_RE = /~\/[^\s<>()[\]"'，。；：！？（）【】、]+/y;
+const POSIX_TOKEN_RE = /\/(?:[^\s<>()[\]"'，。；：！？（）【】、/]+\/)+[^\s<>()[\]"'，。；：！？（）【】、/]+/y;
+const CHINESE_PUNCTUATION = "，。；：！？（）【】、";
+
+function isUriTerminator(ch: string): boolean {
+  return /\s/.test(ch) || ch === "<" || ch === ">" || ch === "\"" || ch === "'" || ch === "`" || ch === "]" || ch === ")" || CHINESE_PUNCTUATION.includes(ch);
+}
+
+function isDriveLeftBoundaryOk(text: string, index: number): boolean {
+  if (index <= 0) return true;
+  return !/[A-Za-z0-9+._-]/.test(text[index - 1]!);
+}
+
+function isHomeLeftBoundaryOk(text: string, index: number): boolean {
+  if (index <= 0) return true;
+  return !/[A-Za-z0-9+._-]/.test(text[index - 1]!);
+}
+
+function isPosixLeftBoundaryOk(text: string, index: number): boolean {
+  if (index <= 0) return true;
+  const prev = text[index - 1]!;
+  // A colon is normally a valid left neighbour (`路径:/home/…`), except as part of a `://` scheme.
+  if (prev === ":") return text[index + 1] !== "/";
+  return !/[A-Za-z0-9+._/-]/.test(prev);
+}
+
+/** Length of a non-local URI starting at `index`, or 0 when no non-local URI starts there. */
+function matchNonLocalUriLength(text: string, index: number): number {
+  NON_LOCAL_URI_SCHEME_RE.lastIndex = index;
+  const match = NON_LOCAL_URI_SCHEME_RE.exec(text);
+  if (!match || match.index !== index) return 0;
+  const rawScheme = match[0].slice(0, -1);
+  if (rawScheme.length < 2) return 0; // single letters are Windows drive prefixes, not URI schemes
+  const scheme = rawScheme.toLowerCase();
+  if (scheme === "file") return 0; // file:// is handled by the local file-URI rule
+  const afterScheme = index + match[0].length;
+  const hasAuthority = text.startsWith("//", afterScheme);
+  if (!hasAuthority && !NON_AUTHORITY_URI_SCHEMES.has(scheme)) return 0;
+  let end = afterScheme;
+  while (end < text.length && !isUriTerminator(text[end]!)) end += 1;
+  if (hasAuthority ? end <= afterScheme + 2 : end <= afterScheme) return 0;
+  return end - index;
+}
+
+/** End index (exclusive) of a local path token starting at `index`, or -1 when none starts there. */
+function matchLocalPathTokenEnd(text: string, index: number): number {
+  const trySticky = (re: RegExp): number => {
+    re.lastIndex = index;
+    const match = re.exec(text);
+    return match && match.index === index ? index + match[0].length : -1;
+  };
+  // Priority 2: file:// (any case, URL encoding, parentheses inside the body).
+  const fileEnd = trySticky(FILE_URI_TOKEN_RE);
+  if (fileEnd > 0) return fileEnd;
+  // Priority 3: Windows drive path.
+  if (isDriveLeftBoundaryOk(text, index)) {
+    const driveEnd = trySticky(WINDOWS_DRIVE_TOKEN_RE);
+    if (driveEnd > 0) return driveEnd;
+  }
+  // Priority 4: UNC (raw double backslash or mdast-unescaped single backslash).
+  const uncEnd = trySticky(UNC_TOKEN_RE);
+  if (uncEnd > 0) return uncEnd;
+  // Priority 5: home directory.
+  if (isHomeLeftBoundaryOk(text, index)) {
+    const homeEnd = trySticky(HOME_TOKEN_RE);
+    if (homeEnd > 0) return homeEnd;
+  }
+  // Priority 6: POSIX absolute path with at least two non-empty segments.
+  if (text[index] === "/" && isPosixLeftBoundaryOk(text, index)) {
+    const posixEnd = trySticky(POSIX_TOKEN_RE);
+    if (posixEnd > 0) return posixEnd;
+  }
+  return -1;
+}
+
+function safeVisiblePathReplacement(token: string): string {
+  const safe = safeVisiblePathBasename(token);
+  return safe.length > 0 ? safe : "图片";
+}
+
+/**
+ * R257 r3 / R2-B1+B2 root rewrite: protocol-first single-pass visible path sanitizer.
+ * Non-local URIs and ordinary prose are preserved exactly; only real local path/file tokens are
+ * replaced by their safe basename so raw paths can never reach chat alt or QA body.
  */
 export function sanitizeVisiblePathTokens(raw: string | null | undefined): string {
   const text = String(raw ?? "");
   if (text.length === 0) return "";
-  return text.replace(
-    /file:\/\/[^\s<>\[\]"']+|[A-Za-z]:[\\/][^\s<>\[\]"']*|\\\\[^\s<>\[\]"']+|(?:^|(?<=[\s(<\["']))\/[^\s<>\[\]"']+\/[^\s<>\[\]"']*/gi,
-    token => {
-      const safe = safeVisiblePathBasename(token);
-      return safe.length > 0 ? safe : "图片";
-    },
-  );
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    // Priority 1: non-local URI protocols (whole segment copied verbatim).
+    const uriLength = matchNonLocalUriLength(text, i);
+    if (uriLength > 0) {
+      out += text.slice(i, i + uriLength);
+      i += uriLength;
+      continue;
+    }
+    // Paired angle brackets are only stripped when they wrap a REAL local path/file token.
+    if (text[i] === "<") {
+      const innerEnd = matchLocalPathTokenEnd(text, i + 1);
+      if (innerEnd > i + 1 && text[innerEnd] === ">") {
+        out += safeVisiblePathReplacement(text.slice(i + 1, innerEnd));
+        i = innerEnd + 1;
+        continue;
+      }
+      out += "<";
+      i += 1;
+      continue;
+    }
+    const localEnd = matchLocalPathTokenEnd(text, i);
+    if (localEnd > i) {
+      out += safeVisiblePathReplacement(text.slice(i, localEnd));
+      i = localEnd;
+      continue;
+    }
+    out += text[i]!;
+    i += 1;
+  }
+  return out;
 }
 
-/** R257 r2 / R1-M1: normalized path-free alt/body label for pure local raster links. */
+/** R257 r2 / R1-M1 + r3 / R2-B1: normalized path-free alt/body label for pure local raster links. */
 export function sanitizeLinkVisibleText(raw: string | null | undefined): string {
-  // Residual raw HTML labels keep literal angle brackets around autolinks; never emit them as markup.
-  return cleanAlt(sanitizeVisiblePathTokens(raw).replace(/[<>]/g, " "));
+  // Never strip angle brackets globally: `x < y > z` must stay literal; the lexer already removed
+  // only `<…>` wrappers around real local paths (e.g. `<file:///…>` → basename).
+  return cleanAlt(sanitizeVisiblePathTokens(raw));
 }
 
 /** Pre-order document traversal without recursion (very deep messages cannot overflow the stack). */
@@ -124,25 +256,108 @@ function* walk(root: AstNode): Generator<AstNode> {
   }
 }
 
+/** Block-level mdast containers where inline HTML element scopes cannot cross a block boundary. */
+const BLOCK_BOUNDARY_NODE_TYPES = new Set([
+  "root", "paragraph", "heading", "blockquote", "list", "listItem", "table", "tableRow", "tableCell",
+  "footnoteDefinition", "definition", "thematicBreak", "code", "math", "yaml", "toml",
+]);
+
+/** HTML void elements (never open a raw-HTML scope). */
+const HTML_VOID_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "bgsound", "frame", "image",
+]);
+
+interface HtmlTagToken {
+  readonly name: string;
+  readonly closing: boolean;
+  readonly selfClosing: boolean;
+}
+
 /**
- * Conservative raw-HTML boundary on top of pure mdast node types (no HTML lexing/regexes):
- * mdast emits block HTML as a leaf `html` node, but inline raw tags inside a paragraph/table cell
- * are sibling `html` nodes and Markdown-looking text between them is still parsed. We treat any
- * non-root inline container that directly contains a raw `html` child as opaque for discovery,
- * so `<code>![fake](…)</code>` or `<span>![fake](…)</span>` cannot become a tile. This may skip a
- * real image sharing a paragraph with inline HTML (accepted false negative: same policy as host
- * raw HTML being private/unreplicated). Definitions are still collected from ordinary AST nodes.
+ * Deterministic HTML tag scanner for mdast `html` node values: skips comments, CDATA, declarations
+ * and processing instructions; honours quoted attribute values (so `>` inside quotes does not end a
+ * tag); yields lower-cased tag name + closing/self-closing flags. Never uses a regex over the whole
+ * document and never throws on malformed input.
+ */
+function forEachHtmlTag(raw: string, callback: (tag: HtmlTagToken) => void): void {
+  let i = 0;
+  while (i < raw.length) {
+    const lt = raw.indexOf("<", i);
+    if (lt < 0) return;
+    i = lt;
+    if (raw.startsWith("<!--", i)) {
+      const end = raw.indexOf("-->", i + 4);
+      if (end < 0) return;
+      i = end + 3;
+      continue;
+    }
+    if (raw.startsWith("<![CDATA[", i)) {
+      const end = raw.indexOf("]]>", i + 9);
+      if (end < 0) return;
+      i = end + 3;
+      continue;
+    }
+    if (raw.startsWith("<!", i) || raw.startsWith("<?", i)) {
+      const end = raw.indexOf(">", i + 2);
+      if (end < 0) return;
+      i = end + 1;
+      continue;
+    }
+    let j = i + 1;
+    let closing = false;
+    if (raw[j] === "/") { closing = true; j += 1; }
+    if (j >= raw.length || !/[A-Za-z]/.test(raw[j]!)) { i = lt + 1; continue; }
+    const nameStart = j;
+    while (j < raw.length && /[A-Za-z0-9:-]/.test(raw[j]!)) j += 1;
+    const name = raw.slice(nameStart, j).toLowerCase();
+    let quote = "";
+    let k = j;
+    let closed = false;
+    while (k < raw.length) {
+      const ch = raw[k]!;
+      if (quote) { if (ch === quote) quote = ""; }
+      else if (ch === "\"" || ch === "'") quote = ch;
+      else if (ch === ">") { closed = true; break; }
+      k += 1;
+    }
+    const rawTag = closed ? raw.slice(i, k + 1) : raw.slice(i);
+    const selfClosing = /\/\s*>$/.test(rawTag);
+    callback({ name, closing, selfClosing });
+    i = closed ? k + 1 : raw.length;
+  }
+}
+
+function popMatchingHtmlTag(stack: string[], name: string): void {
+  for (let s = stack.length - 1; s >= 0; s -= 1) {
+    if (stack[s] === name) { stack.length = s; return; }
+  }
+}
+
+/**
+ * R257 r3 / R2-B5: raw-HTML opacity is a real streaming open-element scope, not a paragraph-wide
+ * boolean. Markdown-looking text inside an open inline raw-HTML element (`<span>…</span>`,
+ * `<code>…</code>`, `<svg>…</svg>`) is opaque for discovery; after the matching closing tag (or a
+ * void tag such as `<img>`) ordinary Markdown text is visible again. Scopes never cross block
+ * boundaries (each paragraph/table cell/heading resets the stack).
  */
 function* walkConservative(root: AstNode): Generator<{ node: AstNode; htmlOpaque: boolean; ancestors: readonly AstNode[] }> {
-  const stack: Array<{ node: AstNode; htmlOpaque: boolean; ancestors: readonly AstNode[] }> = [{ node: root, htmlOpaque: false, ancestors: [] }];
+  const stack: Array<{ node: AstNode; ancestors: readonly AstNode[] }> = [{ node: root, ancestors: [] }];
+  const openHtmlTags: string[] = [];
   while (stack.length > 0) {
-    const { node, htmlOpaque, ancestors } = stack.pop()!;
+    const { node, ancestors } = stack.pop()!;
+    if (BLOCK_BOUNDARY_NODE_TYPES.has(node.type)) openHtmlTags.length = 0;
+    const htmlOpaque = openHtmlTags.length > 0;
+    if (node.type === "html" && typeof node.value === "string") {
+      forEachHtmlTag(node.value, tag => {
+        if (tag.closing) popMatchingHtmlTag(openHtmlTags, tag.name);
+        else if (!tag.selfClosing && !HTML_VOID_TAGS.has(tag.name)) openHtmlTags.push(tag.name);
+      });
+    }
     yield { node, htmlOpaque, ancestors };
     const children = node.children;
     if (!children || children.length === 0) continue;
-    const inlineHtmlBoundary = node !== root && children.some(child => child.type === "html");
     const childAncestors = [...ancestors, node];
-    for (let i = children.length - 1; i >= 0; i -= 1) stack.push({ node: children[i]!, htmlOpaque: htmlOpaque || inlineHtmlBoundary, ancestors: childAncestors });
+    for (let i = children.length - 1; i >= 0; i -= 1) stack.push({ node: children[i]!, ancestors: childAncestors });
   }
 }
 
@@ -495,61 +710,77 @@ function displayFileNameFromDestination(destination: string): string {
 }
 
 /**
- * R1B (host adaptMarkdownMath parity for slash delimiters; NOT a copy of private code):
+ * R1B + R257 r3 / R2-B4+B5 (host adaptMarkdownMath parity for slash delimiters; NOT a copy of private code):
  * Paseo 0.22.4 hides `\(…\)` and `\[…\]` math ranges from final image collection. Canonical
  * micromark math only recognizes dollar forms, so we conservatively derive slash-delimiter ranges
- * from mdast `text` node raw source positions only. Text inside code/inlineCode/html/math nodes is
- * never a `text` child (or is under the htmlOpaque boundary), so a delimiter merely quoted in code
- * cannot open/close math. Delimiters pair across text nodes/paragraphs in document order for the
- * common inline case; any unmatched opener fails closed through EOF. We intentionally do not parse
- * TeX, validate escapes beyond raw `\\(`/`\\[` pairs, or reproduce the host's private full scanner.
+ * from mdast `text` node raw source positions only. Text inside code/inlineCode/math nodes is never
+ * a `text` child, so a delimiter merely quoted in code cannot open/close math.
+ *
+ * Inline raw HTML is tracked with a REAL streaming code-element stack over ALL descendants (not a
+ * direct-parent check): the code tag set is strictly {code, pre, kbd, samp, var}. While that stack
+ * is non-empty (even when the delimiter text sits inside `**strong**` / `*emphasis*` / links), no
+ * `\(`/`\[`/`\)`/`\]` is recognized. Non-code tags (svg/script/style/img/iframe/…) never touch the
+ * stack, so math containing harmless or dangerous non-code tags keeps pairing normally. The stack
+ * resets at every block/paragraph boundary; unmatched openers still fail closed through EOF.
+ * Delimiters pair across text nodes/paragraphs in document order for the common inline case.
  */
+const INLINE_HTML_CODE_TAGS = new Set(["code", "pre", "kbd", "samp", "var"]);
+
 function collectSlashMathRanges(root: AstNode, originalMarkdown: string): Array<{ start: number; end: number }> {
   const ranges: Array<{ start: number; end: number }> = [];
   const openers: Array<{ kind: "(" | "["; start: number }> = [];
-  const rawHtmlCodeLikeTags = /^<\/?\s*(?:code|pre|kbd|samp|script|style|textarea|iframe|svg|math|object|embed|template)\b/i;
-  for (const { node, htmlOpaque, ancestors } of walkConservative(root)) {
-    // R1-S2: harmless inline HTML (e.g. `<b>`) must not disable slash-math pairing protection.
-    if (node.type !== "text") continue;
-    // Existing R1B contract: raw HTML code-like elements are opaque, so delimiters written inside
-    // `<code>\(</code>` never open a formula. Only harmless inline HTML keeps pairing active.
-    if (htmlOpaque) {
-      const container = ancestors[ancestors.length - 1];
-      const codeLikeRawHtml = container?.children?.some(child =>
-        child.type === "html" && typeof child.value === "string" && rawHtmlCodeLikeTags.test(child.value.trim()));
-      if (codeLikeRawHtml) continue;
-    }
-    const start = node.position?.start?.offset;
-    const end = node.position?.end?.offset;
-    if (typeof start !== "number" || typeof end !== "number" || start < 0 || end <= start) continue;
-    const raw = originalMarkdown.slice(start, end);
-    let i = 0;
-    while (i < raw.length) {
-      if (raw[i] !== "\\") { i += 1; continue; }
-      // R2-MF-01: consume the maximal consecutive backslash run. Only an ODD run escapes the
-      // final backslash into a LaTeX delimiter; even runs are literal escaped backslashes.
-      const runStart = i;
-      while (i < raw.length && raw[i] === "\\") i += 1;
-      const runEnd = i;
-      const runLen = runEnd - runStart;
-      const next = raw[runEnd];
-      if (runLen % 2 === 1 && (next === "(" || next === "[" || next === ")" || next === "]")) {
-        const delimStart = runEnd - 1; // the last (odd) backslash pairs with the following bracket
-        if (next === "(" || next === "[") {
-          openers.push({ kind: next, start: start + delimStart });
-        } else {
-          const wanted = next === ")" ? "(" : "[";
-          const top = openers[openers.length - 1];
-          if (top && top.kind === wanted) {
-            openers.pop();
-            ranges.push({ start: top.start, end: start + runEnd + 1 });
+  const codeHtmlStack: string[] = [];
+  const stack: AstNode[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (BLOCK_BOUNDARY_NODE_TYPES.has(node.type)) codeHtmlStack.length = 0;
+    if (node.type === "html" && typeof node.value === "string") {
+      forEachHtmlTag(node.value, tag => {
+        if (!INLINE_HTML_CODE_TAGS.has(tag.name)) return;
+        if (tag.closing) popMatchingHtmlTag(codeHtmlStack, tag.name);
+        else if (!tag.selfClosing) codeHtmlStack.push(tag.name);
+      });
+    } else if (node.type === "text" && codeHtmlStack.length === 0) {
+      // R1-S2: harmless inline HTML keeps pairing active; any code-tag ancestor is excluded above.
+      const start = node.position?.start?.offset;
+      const end = node.position?.end?.offset;
+      if (typeof start !== "number" || typeof end !== "number" || start < 0 || end <= start) {
+        // fall through to child traversal below (text nodes have no children)
+      } else {
+        const raw = originalMarkdown.slice(start, end);
+        let i = 0;
+        while (i < raw.length) {
+          if (raw[i] !== "\\") { i += 1; continue; }
+          // R2-MF-01: consume the maximal consecutive backslash run. Only an ODD run escapes the
+          // final backslash into a LaTeX delimiter; even runs are literal escaped backslashes.
+          const runStart = i;
+          while (i < raw.length && raw[i] === "\\") i += 1;
+          const runEnd = i;
+          const runLen = runEnd - runStart;
+          const next = raw[runEnd];
+          if (runLen % 2 === 1 && (next === "(" || next === "[" || next === ")" || next === "]")) {
+            const delimStart = runEnd - 1; // the last (odd) backslash pairs with the following bracket
+            if (next === "(" || next === "[") {
+              openers.push({ kind: next, start: start + delimStart });
+            } else {
+              const wanted = next === ")" ? "(" : "[";
+              const top = openers[openers.length - 1];
+              if (top && top.kind === wanted) {
+                openers.pop();
+                ranges.push({ start: top.start, end: start + runEnd + 1 });
+              }
+              // Mismatched/orphan closers are ordinary characters; an outer unmatched opener stays open
+              // and consequently fails closed to EOF.
+            }
+            i = runEnd + 1; // skip both the last backslash and its paired bracket
           }
-          // Mismatched/orphan closers are ordinary characters; an outer unmatched opener stays open
-          // and consequently fails closed to EOF.
+          // Even run or non-target following character: the whole backslash run is already skipped.
         }
-        i = runEnd + 1; // skip both the last backslash and its paired bracket
       }
-      // Even run or non-target following character: the whole backslash run is already skipped.
+    }
+    const children = node.children;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]!);
     }
   }
   for (const leftover of openers) ranges.push({ start: leftover.start, end: originalMarkdown.length });

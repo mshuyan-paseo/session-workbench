@@ -1,6 +1,6 @@
 import type { StoredChoiceCard } from "../../shared/choices.ts";
 import type { QaRenderedBlock, QaRenderedRound } from "../../shared/qa-contract.ts";
-import { collectQaMarkdownImageAnalysis, readablePlaceholderAlt, type QaMarkdownImageOccurrence } from "../../shared/chat-image-strip.ts";
+import { collectQaMarkdownImageAnalysis, readablePlaceholderAlt, sanitizeVisiblePathTokens, type QaMarkdownImageOccurrence } from "../../shared/chat-image-strip.ts";
 import { decodeWorkspaceLocalImageDestination, isLocalRasterPath } from "../../shared/local-image-reference.ts";
 import { sha256Hex, type ArchivedRound, type ArchivedTopic } from "./archive.ts";
 import {
@@ -232,7 +232,7 @@ function scanRichHtmlEvents(text: string, codeRanges: readonly CodeRange[]): Htm
 }
 
 function placeholderText(altRaw: string | null | undefined): string {
-  const clean = readablePlaceholderAlt(altRaw);
+  const clean = readablePlaceholderAlt(sanitizeVisiblePathTokens(altRaw));
   return `[图片：${clean.length > 0 ? clean : "未提供说明"}]`;
 }
 

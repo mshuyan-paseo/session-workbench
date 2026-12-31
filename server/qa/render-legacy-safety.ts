@@ -1,4 +1,4 @@
-import { sanitizeLinkVisibleText } from "../../shared/chat-image-strip.ts";
+import { readablePlaceholderAlt, sanitizeLinkVisibleText, sanitizeVisiblePathTokens } from "../../shared/chat-image-strip.ts";
 
 /**
  * R257 R145 compatibility shield (downgrade-only, NEVER discovery/promotion):
@@ -10,7 +10,15 @@ import { sanitizeLinkVisibleText } from "../../shared/chat-image-strip.ts";
  *  - local raster links with balanced nested labels, balanced paren/angle destinations, escapes,
  *    and any of the three CommonMark titles (including nested-paren titles);
  *  - local `file:///` autolinks;
- *  - strict CommonMark §4.7 reference definitions ONLY inside raw HTML blocks.
+ *  - strict CommonMark §4.7 reference definitions on every non-protected full line (ordinary
+ *    Markdown paragraphs and raw HTML blocks alike) that mdast did not already remove.
+ *
+ * R257 r3 / R2-B3+B6+B7+SUG-02:
+ *  - protection is decided by whether the match START index falls inside a protected range, so a
+ *    tiny inline-code backtick span inside alt/label can never disable downgrade of the whole
+ *    residual image/link/autolink;
+ *  - a residual local link whose balanced label itself contains residual image syntax is downgraded
+ *    to a readable plain-text placeholder (`[图片：alt]`) — never to raw `![…](…)` or paths.
  * This shield never yields image blocks, strip candidates, gallery items, or trusted paths, and it
  * skips protected code/math ranges plus already-covered AST occurrence ranges.
  */
@@ -52,6 +60,12 @@ function isProtectedIndex(ranges: readonly Range[], index: number): boolean {
 
 function overlapsAny(ranges: readonly Range[], start: number, end: number): boolean {
   return ranges.some(r => start < r.end && end > r.start);
+}
+
+/** R257 r3 / R2-B7: path-free placeholder text for a residual image nested inside a link label. */
+function legacyImagePlaceholder(altRaw: string): string {
+  const clean = readablePlaceholderAlt(sanitizeVisiblePathTokens(altRaw));
+  return `[图片：${clean.length > 0 ? clean : "未提供说明"}]`;
 }
 
 /** Balanced CommonMark label bracket scanner: supports nested `[...]`, escapes and inline code spans. */
@@ -188,8 +202,10 @@ export function scanLegacyResidualMarkdownImages(
       if (refEnd < 0) { i += 2; continue; }
       const matchEnd = refEnd + 1;
       i = matchEnd;
-      if (overlapsAny(protectedRanges, matchStart, matchEnd)) continue;
-      if (overlapsAny(coveredRanges, matchStart, matchEnd)) continue;
+      // R257 r3 / R2-B6+SUG-02: start-index protection only; a backtick span inside alt must not
+      // disable downgrade of the reference-style image.
+      if (isProtectedIndex(protectedRanges, matchStart)) continue;
+      if (isProtectedIndex(coveredRanges, matchStart)) continue;
       events.push({ start: matchStart, end: matchEnd, alt });
       continue;
     }
@@ -198,11 +214,35 @@ export function scanLegacyResidualMarkdownImages(
     if (!tail) { i += 2; continue; }
     const matchEnd = tail.end;
     i = matchEnd;
-    if (overlapsAny(protectedRanges, matchStart, matchEnd)) continue;
-    if (overlapsAny(coveredRanges, matchStart, matchEnd)) continue;
+    if (isProtectedIndex(protectedRanges, matchStart)) continue;
+    if (isProtectedIndex(coveredRanges, matchStart)) continue;
     events.push({ start: matchStart, end: matchEnd, alt });
   }
   return events;
+}
+
+/** R257 r3 / R2-B7: replace residual image syntax inside a link label with safe placeholders. */
+function sanitizeResidualLinkLabel(
+  text: string,
+  labelStart: number,
+  labelEnd: number,
+  _protectedRanges: readonly Range[],
+  _coveredRanges: readonly Range[],
+): string {
+  const rawLabel = text.slice(labelStart, labelEnd);
+  let replaced = "";
+  let cursor = 0;
+  // The outer link is being downgraded to plain text, so every residual image form inside its label
+  // (including one wrapped in backticks) must become a placeholder rather than survive as raw `![`.
+  for (const image of scanLegacyResidualMarkdownImages(rawLabel, [], [])) {
+    replaced += rawLabel.slice(cursor, image.start);
+    replaced += legacyImagePlaceholder(image.alt);
+    cursor = image.end;
+  }
+  replaced += rawLabel.slice(cursor);
+  // Residual link labels become plain readable text: inline-code backticks are stripped so no raw
+  // Markdown/image/link syntax survives after the outer `[label](dest)` has been downgraded.
+  return sanitizeLinkVisibleText(replaced.replace(/`/g, " "));
 }
 
 /** Balanced residual local raster links inside raw HTML blocks: downgrade to readable label only. */
@@ -228,11 +268,11 @@ export function scanLegacyResidualLocalLinks(
     const start = i;
     const end = tail.end;
     i = end;
-    if (overlapsAny(protectedRanges, start, end)) continue;
-    if (overlapsAny(coveredRanges, start, end)) continue;
+    if (isProtectedIndex(protectedRanges, start)) continue;
+    if (isProtectedIndex(coveredRanges, start)) continue;
     const decoded = decodeLocal(tail.destination);
     if (!decoded.ok || !isLocalRasterPath(decoded.path)) continue;
-    events.push({ start, end, label: sanitizeLinkVisibleText(text.slice(start + 1, labelEnd)) });
+    events.push({ start, end, label: sanitizeResidualLinkLabel(text, start + 1, labelEnd, protectedRanges, coveredRanges) });
   }
   return events;
 }
@@ -249,8 +289,8 @@ export function scanLegacyResidualAutolinks(
   for (const match of text.matchAll(autolinkRe)) {
     const start = match.index ?? 0;
     const end = start + match[0].length;
-    if (overlapsAny(protectedRanges, start, end)) continue;
-    if (overlapsAny(coveredRanges, start, end)) continue;
+    if (isProtectedIndex(protectedRanges, start)) continue;
+    if (isProtectedIndex(coveredRanges, start)) continue;
     const url = match[0].slice(1, -1);
     const safe = sanitizeLinkVisibleText(url);
     events.push({ start, end, label: safe.length > 0 ? safe : "图片" });
@@ -354,20 +394,26 @@ export function isStrictCommonMarkDefinitionLine(line: string): boolean {
   return i === line.length;
 }
 
-/** Residual definitions are removed ONLY on lines inside raw HTML block/node ranges and only if strictly valid. */
+/**
+ * R257 r3 / R2-B3: residual definitions are removed on EVERY non-protected full line of the whole
+ * document (ordinary Markdown paragraphs and raw HTML blocks alike) only when the line is a strictly
+ * valid CommonMark §4.7 definition. Plain prose lines are never swallowed; lines already removed by
+ * mdast (`coveredRanges`) and any protected code/math line are skipped. The legacy `htmlRanges`
+ * parameter is kept for signature compatibility and intentionally no longer restricts the scan.
+ */
 export function scanLegacyResidualDefinitions(
   text: string,
   protectedRanges: readonly Range[],
   coveredRanges: readonly Range[],
-  htmlRanges: readonly Range[],
+  _htmlRanges?: readonly Range[],
 ): LegacySafetyDefinitionEvent[] {
   const events: LegacySafetyDefinitionEvent[] = [];
-  if (typeof text !== "string" || text.length < 5 || htmlRanges.length === 0) return events;
+  if (typeof text !== "string" || text.length < 5) return events;
   let pos = 0;
   while (pos <= text.length) {
     let lineEnd = pos;
     while (lineEnd < text.length && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd += 1;
-    if (lineEnd > pos && overlapsAny(htmlRanges, pos, lineEnd) && !overlapsAny(protectedRanges, pos, lineEnd) && !overlapsAny(coveredRanges, pos, lineEnd)) {
+    if (lineEnd > pos && !overlapsAny(protectedRanges, pos, lineEnd) && !overlapsAny(coveredRanges, pos, lineEnd)) {
       if (isStrictCommonMarkDefinitionLine(text.slice(pos, lineEnd))) events.push({ start: pos, end: lineEnd });
     }
     if (lineEnd >= text.length) break;

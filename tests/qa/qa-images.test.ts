@@ -122,7 +122,7 @@ test("R145 图片: 根白名单 realpath 防穿越/符号链接逃逸/目录/设
   }
 });
 
-test("R145 图片: 超过 4 MiB 的原始字节返回 TOO_LARGE 且不回传字节", async () => {
+test("R145 图片: 超过 8 MiB（MAX_IMAGE_BYTES）的原始字节返回 TOO_LARGE 且不回传字节", async () => {
   const base = mkdtempSync(join(tmpdir(), "sw-qa-v3-img-big-"));
   try {
     const root = realpathSync(base);
