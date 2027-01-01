@@ -50,8 +50,10 @@ test("统一入口：workspace.archive.before 注册且 dispose 时解除（重�
   assert.equal(f.settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
   assert.equal(f.settings[0].id, "session-workbench");
   // R193 契约更新依据：新增唯一默认关闭开关 keyboardBeacon（additive 默认值字段，旧存储 {} 安全解析为 false）；方案A无开关。
-  assert.deepEqual(f.settings[0].schema.parse({}), { keyboardBeacon: false }, "R193：默认设置产出关闭的信标开关（方案A为原生无条件完整实现，无开关）");
-  assert.deepEqual(f.settings[0].schema.parse({ askWithoutCardGuard: false }), { keyboardBeacon: false }, "旧设置中的 askWithoutCardGuard 字段被安全忽略、升级不报错");
+  // R265 契约更新依据：同一宿主设置 schema additive 新增 archifyProactiveMode 并默认 "proactive"（version 1 不变）；
+  // R193 信标默认 false 与 R186 旧字段安全忽略语义保留，仅同步默认期望对象。
+  assert.deepEqual(f.settings[0].schema.parse({}), { keyboardBeacon: false, archifyProactiveMode: "proactive" }, "R193/R265：默认设置产出关闭的信标开关与主动配图默认模式（方案A无开关）");
+  assert.deepEqual(f.settings[0].schema.parse({ askWithoutCardGuard: false }), { keyboardBeacon: false, archifyProactiveMode: "proactive" }, "旧设置中的 askWithoutCardGuard 字段被安全忽略、升级不报错");
   await cleanup();
   for (const name of ["agent.open.before", "agent.turn.before", "agent.turn.after", "agent.archive.after", "workspace.archive.before"]) {
     assert.ok(f.removed.includes(name), `dispose 必须解除 ${name}`);

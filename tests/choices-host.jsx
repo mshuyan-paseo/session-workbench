@@ -336,6 +336,19 @@ export function SettingsSwitch({ label, hint, value, onValueChange, disabled, te
     </div>
   );
 }
+// R265：官方 SettingsSelect 忠实替身（label/hint/value/options/onValueChange/disabled/testID；真实 select 可交互）。
+export function SettingsSelect({ label, hint, value, options, onValueChange, disabled, testID }) {
+  return (
+    <div data-settings-select="true" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <span>{label}</span>
+      {hint ? <span style={{ opacity: 0.7 }}>{hint}</span> : null}
+      <select data-testid={testID} aria-label={label} value={value} disabled={disabled === true}
+        onChange={event => onValueChange?.(event.target.value)} style={{ cursor: disabled ? 'default' : 'pointer' }}>
+        {(options ?? []).map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+      </select>
+    </div>
+  );
+}
 export const PluginAttachmentItemSchema = z.any();
 export const PluginAttachmentSearchPayloadSchema = z.any();
 export async function copyText() {}

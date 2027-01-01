@@ -95,9 +95,10 @@ export default function contribute(client: PluginClientContext) {
     },
   };
   const removers = [
-    // R193 诊断设置页（REQ-95）：键盘诊断信标开关（默认关闭）。方案A为原生无条件完整实现，无开关。
+    // R193 诊断设置页（REQ-95）：键盘诊断信标开关（默认关闭）；R265 起同页上方承载 Archify 主动配图模式设置。
+    // id 与注册顺序保持不变，仅将可见标题改为「配图与诊断」（经核查无测试钉死旧标题）。
     ...(typeof (client as any).addSettingsScreen === 'function'
-      ? [(client as any).addSettingsScreen({ id: 'diagnostics', title: '诊断', icon: 'Bug', Component: DiagnosticsSettingsScreen })]
+      ? [(client as any).addSettingsScreen({ id: 'diagnostics', title: '配图与诊断', icon: 'Bug', Component: DiagnosticsSettingsScreen })]
       : []),
     client.addAttachmentSource({
       id: ANNOTATION_SOURCE_ID,

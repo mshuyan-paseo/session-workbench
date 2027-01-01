@@ -753,9 +753,11 @@ test("R122 统一入口接线：root contribute 注册 QA RPC、链路附着 QA 
     assert.equal(handlerNames.length, 16, `R225 退役 goal.wake 后 14 个 RPC/订阅 + R251 两个只读 RPC = 16: ${handlerNames.join(",")}`);
     assert.equal(settings.length, 1, "R186/R193：仍经官方 registerSettings 保留同一宿主设置定义");
     assert.equal(settings[0].id, "session-workbench");
-    assert.deepEqual(settings[0].schema.parse({}), { keyboardBeacon: false }, "R193：默认设置产出关闭的信标开关");
-    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: false }), { keyboardBeacon: false }, "旧设置关闭值被安全忽略");
-    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: true }), { keyboardBeacon: false }, "旧设置开启值被安全忽略");
+    // R265 契约更新依据：同一宿主设置 schema additive 新增 archifyProactiveMode 并默认 "proactive"（version 1 不变）；
+    // R193 信标默认 false 与 R186 旧设置安全忽略语义逐条保留，仅同步默认期望对象。
+    assert.deepEqual(settings[0].schema.parse({}), { keyboardBeacon: false, archifyProactiveMode: "proactive" }, "R193/R265：默认设置产出关闭的信标开关与主动配图默认模式");
+    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: false }), { keyboardBeacon: false, archifyProactiveMode: "proactive" }, "旧设置关闭值被安全忽略");
+    assert.deepEqual(settings[0].schema.parse({ askWithoutCardGuard: true }), { keyboardBeacon: false, archifyProactiveMode: "proactive" }, "旧设置开启值被安全忽略");
     const out = await hooks.get("agent.open.before")!({
       request: {
         agentId: "agent-a", provider: "antigravity", purpose: "interactive", background: false, reason: "create",

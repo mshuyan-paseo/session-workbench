@@ -627,6 +627,10 @@ export function SettingsSection({ title, info, children, testID }) {
 export function SettingsSwitch({ label, hint, value, onValueChange, disabled, testID }) {
   return { type: 'SettingsSwitch', props: { label, hint, value, onValueChange, disabled, testID } };
 }
+// R265：官方 SettingsSelect 真实契约（value/options/onValueChange(value)/disabled/label/hint/testID）。
+export function SettingsSelect({ label, hint, value, options, onValueChange, disabled, testID }) {
+  return { type: 'SettingsSelect', props: { label, hint, value, options, onValueChange, disabled, testID } };
+}
 
 // ---- mobile storage RPC + watch double ----
 const EMPTY_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });

@@ -10,6 +10,7 @@ import { annotationSearchRpc } from "./shared/attachment.ts";
 import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from "./shared/mobile-rpc.ts";
 import { keyboardBeaconRpc } from "./shared/keyboard-beacon.ts";
 import { createKeyboardBeaconHandler } from "./server/keyboard-beacon.ts";
+import { createArchifyPromptHandlers } from "./server/archify/index.ts";
 import { sanitizeText } from "./shared/sanitize.ts";
 import { sessionWorkbenchSettings } from "./shared/settings.ts";
 import { MetadataTransactionManager } from "./server/metadata-tx.ts";
@@ -60,6 +61,8 @@ export interface SessionWorkbenchOptions {
   qaQueueSendTimeoutMs?: number;
   qaQueuePersistRetryMs?: number;
   qaLog?: (line: string) => void;
+  /** R265 测试注入 Archify 规则块的平台判定（生产缺省 process.platform；仅 linux 追加 sshfs 避坑）。 */
+  archifyPlatform?: string;
 }
 
 export default function contribute(server: PluginServerContext, options: SessionWorkbenchOptions = {}) {
@@ -69,7 +72,13 @@ export default function contribute(server: PluginServerContext, options: Session
   const tx = new MetadataTransactionManager(servicePaseo.agents);
   const requirements = createRequirementHandlers({ tx, paseo: servicePaseo });
   // 宿主设置定义保持注册（R186：唯一历史开关已退役，旧设置字段由空 schema 安全忽略）。
-  server.registerSettings(sessionWorkbenchSettings);
+  const settings = server.registerSettings(sessionWorkbenchSettings);
+  // R265：Archify 主动调用规则生命周期（构造即订阅设置并立刻 read；仅交互式顶层根会话注入）。
+  const archifyPrompt = createArchifyPromptHandlers({
+    settings,
+    platform: options.archifyPlatform ?? process.platform,
+    log,
+  });
   const goal = new GoalEngine({
     tx,
     paseo: servicePaseo,
@@ -201,7 +210,11 @@ export default function contribute(server: PluginServerContext, options: Session
       const withGoal = goal.onOpenBefore(afterChoices);
       // R162：问答面板 v3 仅向交互式顶层根会话补充 mark_qa_topic 极简语义标记与精简规范。
       const withQaMark = await qaV3!.openBefore({ request: (withGoal ?? afterChoices) as any });
-      return (withQaMark as any) ?? withGoal ?? withChoices ?? withRequirements;
+      const previousResult = (withQaMark as any) ?? withGoal ?? withChoices ?? withRequirements;
+      // R265：唯一 open.before 链末尾按宿主设置注入 Archify 规则；关闭时原样保留此前所有模块的输出。
+      const effectiveRequest = ((withQaMark as any) ?? withGoal ?? afterChoices) as typeof request;
+      const withArchify = await archifyPrompt.openBefore({ request: effectiveRequest });
+      return (withArchify as any) ?? previousResult;
     }),
     server.addHook("agent.turn.before", async (event, context) => {
       await requirements.turnBefore(event, context);
@@ -257,6 +270,7 @@ export default function contribute(server: PluginServerContext, options: Session
   // 完整幂等清理：取消启动重试/在途恢复 → 解除钩子 → 停问答/需求/批注/目标/事务。
   return async () => {
     disposed = true;
+    archifyPrompt.dispose();
     const pendingLoops = [startupLoop].filter((loop): loop is RetryScheduler => loop !== null);
     startupLoop = null;
     await Promise.allSettled(pendingLoops.map(loop => loop.stop()));

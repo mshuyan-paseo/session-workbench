@@ -15,13 +15,22 @@ import { z } from "zod";
  *    结构化证据经 mobile.keyboard.beacon 写插件日志（脱敏+限频，绝不携带用户正文）。
  * 方案A（REQ-96）经用户拍板为完整实现：原生 iOS/Android 无条件走 SDK Modal 底部抽屉，
  * 不再设开关；桌面/移动 Web 保持 v0.8.13 内联输入，故无 composerSheet 字段。
+ *
+ * R265（session-workbench v0.9.10）：新增宿主级 Archify 主动配图模式，additive 默认值字段
+ * （旧存储 {} / 仅含 keyboardBeacon / 仅含 R186 已退役旧字段均可无损解析，version 保持 1）：
+ *  - archifyProactiveMode：仅向交互式顶层根会话注入 Archify 调用规则的宿主级开关；
+ *    proactive（默认，高价值场景主动配图）/ on-demand（仅按需生成）/ off（关闭注入）。
  */
+export const ARCHIFY_PROACTIVE_MODES = ["proactive", "on-demand", "off"] as const;
+export type ArchifyProactiveMode = (typeof ARCHIFY_PROACTIVE_MODES)[number];
+
 export const sessionWorkbenchSettings = defineSettings({
   id: "session-workbench",
   scope: "host",
   version: 1,
   schema: z.object({
     keyboardBeacon: z.boolean().default(false),
+    archifyProactiveMode: z.enum(ARCHIFY_PROACTIVE_MODES).default("proactive"),
   }),
 });
 

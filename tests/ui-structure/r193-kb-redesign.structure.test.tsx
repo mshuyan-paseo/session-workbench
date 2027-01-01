@@ -75,10 +75,11 @@ const byTestID = (root: any, testID: string) => root.findAll((n: any) => n.props
 const hostNode = (renderer: ReactTestRenderer, testID: string) =>
   renderer.root.findAll((n: any) => n.props?.testID === testID && typeof n.type === "string")[0];
 
-function settingsState(values: { keyboardBeacon?: boolean }, saveSpy?: (values: any, revision: string) => Promise<boolean>) {
+function settingsState(values: { keyboardBeacon?: boolean; archifyProactiveMode?: "proactive" | "on-demand" | "off" }, saveSpy?: (values: any, revision: string) => Promise<boolean>) {
   return {
     status: "ready",
-    values: { keyboardBeacon: false, ...values },
+    // R265：宿主设置新增 archifyProactiveMode（默认 proactive）；此旧回归只驱动信标开关，完整保留两字段形状。
+    values: { keyboardBeacon: false, archifyProactiveMode: "proactive", ...values },
     revision: "1",
     saving: false,
     saveError: null,
@@ -278,7 +279,9 @@ test("R193-STRUCT-SHEET-5 原生 legacy 卡片专注页底栏成入口、抽屉�
 });
 
 test("R193-STRUCT-SETTINGS-1 诊断设置页用宿主 SettingsSwitch（MF-02）：label/value/onValueChange(boolean) 契约 + 默认关闭 + save 持久化", async () => {
-  expect(sessionWorkbenchSettings.schema.parse({})).toEqual({ keyboardBeacon: false });
+  // R265 契约更新依据：同一宿主设置 schema additive 新增 archifyProactiveMode 默认 "proactive"（version 1 不变）；
+  // SettingsSelect 由既有 ui-structure 替身（scripts/ui-structure/ui-doubles.tsx）完整提供，本测试仍锁定唯一 SettingsSwitch 与信标默认关闭语义。
+  expect(sessionWorkbenchSettings.schema.parse({})).toEqual({ keyboardBeacon: false, archifyProactiveMode: "proactive" });
   const saved: any[] = [];
   harness.settingsOverride = settingsState({}, async (values: any, revision: string) => { saved.push({ values, revision }); return true; });
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;

@@ -286,6 +286,19 @@ export function SettingsSwitch({ label, hint, value, onValueChange, disabled, te
     </div>
   );
 }
+// R265：官方 SettingsSelect（与真实 SDK SettingsSelectProps<Value> 同契约：label/hint/value/options/onValueChange/disabled/testID）。
+export function SettingsSelect({ label, hint, value, options, onValueChange, disabled, testID }) {
+  return (
+    <div data-settings-select="true" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <span>{label}</span>
+      {hint ? <span style={{ opacity: 0.7 }}>{hint}</span> : null}
+      <select data-testid={testID} aria-label={label} value={value} disabled={disabled === true}
+        onChange={event => onValueChange?.(event.target.value)} style={{ cursor: disabled ? 'default' : 'pointer' }}>
+        {(options ?? []).map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+      </select>
+    </div>
+  );
+}
 export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable, style, multiline, scrollEnabled }) => {
   const ref = useRef(null);
   const s = rnStyle(style);
