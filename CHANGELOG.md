@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.10（2027-01-01）
 
 ### R265（`session-workbench v0.9.10` 目标，分支 `feat/r265-archify-proactive-0910`，基线 `origin/main = origin/dev = v0.9.9^{} = 5e14207c81bdd55048aca9530871db926b814e65`，版本保持 `0.9.9`，仅推功能分支，不发版/不打 tag/不推 `main`/`dev`/不安装或重载运行中插件）
 
