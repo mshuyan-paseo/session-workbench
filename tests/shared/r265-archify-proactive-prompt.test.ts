@@ -8,7 +8,7 @@ import {
 import { buildArchifyPrompt } from "../../shared/archify-prompt.ts";
 import { createArchifyPromptHandlers } from "../../server/archify/index.ts";
 import contribute from "../../index.server.ts";
-import { createBareServicePaseo } from "../shared/fake-service-paseo.ts";
+import { createBareServicePaseo } from "./fake-service-paseo.ts";
 
 /**
  * R265（session-workbench v0.9.10）：仅向交互式顶层根会话跨 Provider 注入 Archify 主动调用规则。
@@ -23,8 +23,8 @@ import { createBareServicePaseo } from "../shared/fake-service-paseo.ts";
  *     await 首次 read 的启动竞态、subscribe 优先、read 失败脱敏只记一次并回退默认、
  *     dispose 幂等取消订阅。
  *
- * 本文件是 Node 原生测试（node --experimental-strip-types --test），不进入 npm test 的既有 glob，
- * 需按 REQUIREMENTS.md R265 绑定命令单独执行。
+ * 本文件位于 tests/shared/，由 package.json 既有 test:unit（tests/shared/*.test.ts）原生纳入
+ * node --experimental-strip-types --test 执行，随 npm test 全量运行。
  */
 
 const HEADING = "【Archify 可视化配图规范】";
